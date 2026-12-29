@@ -1,3 +1,4 @@
 unpack
+*.exe
 *.o
 __pycache__/

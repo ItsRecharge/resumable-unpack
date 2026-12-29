@@ -1,107 +1,204 @@
-"""Makes its own data, then interrupts unpacking in every way we claim to survive."""
+"""Interrupts unpacking in every way we claim to survive.
+Usage: test.py PROGRAM...   for example: test.py ./unpack   or: test.py wine ./unpack.exe
+"""
 import filecmp, os, random, shutil, signal, struct, subprocess, sys, tempfile, time, zlib
+from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-UNPACK = os.path.join(HERE, "unpack")
+CMD = [os.path.abspath(a) if os.path.exists(a) else a for a in sys.argv[1:]] or [os.path.join(HERE, "unpack")]
+WINE = "wine" in CMD[0]
+WIN = WINE or os.name == "nt"
+ENV = dict(os.environ, WINEDEBUG="-all")
 T = tempfile.mkdtemp(prefix="rsum")
 random.seed(7)
 P = lambda *a: os.path.join(T, *a)
 
 
-def run(out, *arcs, every=8, mode="quit"):
-    return subprocess.run([UNPACK, "--every", str(every), "--on-error", mode, out, *arcs], capture_output=True, text=True)
+def popen(out, *arcs, every=8, mode="quit", more=()):
+    return subprocess.Popen([*CMD, "--every", str(every), "--on-error", mode, *more, out, *arcs], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=ENV)
 
 
-def same(a, b):
-    fa = sorted(os.path.relpath(os.path.join(r, f), a) for r, _, n in os.walk(a) for f in n)
-    fb = sorted(os.path.relpath(os.path.join(r, f), b) for r, _, n in os.walk(b) for f in n if ".resume" not in r)
-    return fa == fb and filecmp.cmpfiles(a, b, fa, shallow=False)[0] == fa
+def run(*a, **k):
+    p = popen(*a, **k)
+    p.out, p.err = p.communicate(timeout=120)
+    return p
 
 
-def ok(name, cond, extra=""):
-    print(("PASS " if cond else "FAIL ") + name, extra)
+def same(b, a=None):
+    a = a or P("src")
+    walk = lambda d: sorted(os.path.relpath(os.path.join(r, f), d) for r, _, n in os.walk(d) for f in n if ".resume" not in r)
+    return walk(a) == walk(b) and filecmp.cmpfiles(a, b, walk(a), shallow=False)[0] == walk(a)
+
+
+def check(cond, note=""):
     if not cond:
-        sys.exit(1)
+        raise AssertionError(note)
+    return note
 
 
-def saved_at(r):
-    return next((int(l.split("resuming at ")[1].split()[0]) for l in r.stdout.splitlines() if "resuming at" in l), None)
+def saved_at(p):
+    return next((int(l.split("resuming at ")[1].split()[0]) for l in p.out.splitlines() if "resuming at" in l), None)
 
 
-# Mixed data: words, noise, repeats far apart (beyond the 8 MB dictionary), odd sizes.
-os.makedirs(P("src", "sub"))
-words = [bytes(random.choices(b"abcdefghijklmnop", k=random.randint(3, 9))) for _ in range(3000)]
-text = b" ".join(random.choices(words, k=6_000_000))
-noise = random.randbytes(12 << 20)
-for name, body in {"a.txt": text, "noise.bin": noise, "sub/empty": b"", "sub/one": b"x",
-                   "sub/z.bin": bytes(3 << 20) + noise + text[:20 << 20], "tail.bin": text[4096:12_000_001]}.items():
-    with open(P("src", name), "wb") as f:
-        f.write(body)
-print(subprocess.run([sys.executable, os.path.join(HERE, "pack.py"), P("src"), P("t.rsm")], capture_output=True, text=True, check=True).stdout.strip())
-A = P("t.rsm")
-total = sum(os.path.getsize(os.path.join(r, f)) for r, _, n in os.walk(P("src")) for f in n)
+def wait_saved(out, n):
+    """Wait until save number n is on disk."""
+    for _ in range(3000):
+        if newest(out)[0] >= n:
+            return
+        time.sleep(0.01)
+    raise AssertionError("no save appeared")
 
-t = time.time(); r = run(P("o1"), A, every=100000); base = time.time() - t
-ok("plain unpack", r.returncode == 0 and same(P("src"), P("o1")), f"{base:.2f}s {r.stderr}")
-ok("second run skips", "already done" in run(P("o1"), A).stdout)
 
-kills, points = 0, []
-for i in range(60):
-    p = subprocess.Popen([UNPACK, "--every", "4", "--on-error", "quit", P("o2"), A], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def newest(out):
+    best = (0, "")
+    d = os.path.join(out, ".resume")
+    for f in os.listdir(d) if os.path.isdir(d) else []:
+        if f.endswith((".a", ".b")):
+            with open(os.path.join(d, f), "rb") as h:
+                b = h.read(32)
+            if len(b) == 32:
+                best = max(best, (struct.unpack_from("<Q", b, 24)[0], os.path.join(d, f)))
+    return best
+
+
+def wait_line(p, text):
+    seen = ""
+    while text not in seen:
+        l = p.stderr.readline()
+        if not l:
+            raise AssertionError("ended early: " + seen)
+        seen += l
+
+
+def make(path, files):
+    """Hand-made archive holding only empty files, for testing names."""
+    table = b"".join(struct.pack("<HQ", len(n), 0) + n for n in files)
+    head = struct.pack("<QII", 0, 0, len(files)) + b"\x5d\0\0\x80\0" + table
+    with open(path, "wb") as f:
+        f.write(b"RSUM1\0" + struct.pack("<II", len(head), zlib.crc32(head)) + head + bytes(8))
+
+
+def t_plain():
+    p = run(P("o1"), A, B); check(p.returncode == 0 and "checksum OK" in p.out, p.err)
+    check(same(P("o1"), P("both")), "files differ")
+    p = run(P("o1"), A); check("already done" in p.out)
+    os.remove(P("o1", "a.txt")); p = run(P("o1"), A, more=["--overwrite"])
+    return check(p.returncode == 0 and same(P("o1"), P("both")), "deleted file was restored")
+
+
+def t_kill():
+    kills = 0
+    for i in range(6):
+        p = popen(P("o2"), A, every=1)
+        try:
+            wait_saved(P("o2"), newest(P("o2"))[0] + random.randint(2, 5)); time.sleep(random.uniform(0, .03))
+            p.kill(); kills += p.wait() != 0
+        finally:
+            p.kill(); p.communicate()
+    p = run(P("o2"), A)
+    return check(p.returncode == 0 and kills >= 4 and (saved_at(p) or 0) > 0 and same(P("o2")), f"{kills} kills, last resume at {saved_at(p)}, {p.err}")
+
+
+def t_stop():
+    if WIN:
+        return "skipped: no Ctrl+C from here"
+    p = popen(P("o3"), A, every=2); wait_saved(P("o3"), 4); p.send_signal(signal.SIGINT); p.communicate()
+    r = run(P("o3"), A)
+    return check(p.returncode == 3 and (saved_at(r) or 0) > 0 and same(P("o3")), f"resumed at {saved_at(r)}")
+
+
+def t_damage():
+    d = bytearray(open(A, "rb").read()); d[len(d) // 2] ^= 0x55
+    open(P("bad.rsm"), "wb").write(d)
+    p = popen(P("o4"), P("bad.rsm"), mode="wait"); wait_line(p, "damaged")
+    shutil.copy(A, P("good.tmp")); os.replace(P("good.tmp"), P("bad.rsm")); p.communicate(timeout=60)
+    return check(p.returncode == 0 and same(P("o4")), "paused, good copy swapped in, continued")
+
+
+def t_torn():
+    p = popen(P("o5"), A, every=1); wait_saved(P("o5"), 5); p.kill(); p.communicate()
+    with open(newest(P("o5"))[1], "r+b") as f:
+        f.seek(1000); f.write(b"garbage")
+    p = run(P("o5"), A)
+    return check(p.returncode == 0 and (saved_at(p) or 0) > 0 and same(P("o5")), f"used older save at {saved_at(p)}")
+
+
+def t_full():
+    m = P("small"); os.makedirs(m)
+    if os.name == "nt" or subprocess.run(["mount", "-t", "tmpfs", "-o", f"size={TOTAL * 6 // 10 + (18 << 20)}", "tmpfs", m], capture_output=True).returncode:
+        return "skipped: cannot make a small disk here"
     try:
-        so, se = p.communicate(timeout=random.uniform(0.05, base * 0.5) if i < 59 else None)
-    except subprocess.TimeoutExpired:
-        p.send_signal(signal.SIGKILL); so, se = p.communicate(); kills += 1
-    points += [l for l in so.splitlines() if "resuming" in l]
-    if p.returncode == 0:
-        break
-ok("survives kill -9", p.returncode == 0 and kills > 0 and same(P("src"), P("o2")), f"{kills} kills, {len(points)} resumes {se}")
-
-p = subprocess.Popen([UNPACK, "--every", "100000", P("o3"), A], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-time.sleep(base * 0.4); p.send_signal(signal.SIGINT); p.communicate()
-r = run(P("o3"), A)
-ok("Ctrl+C saves then resumes", p.returncode == 3 and (saved_at(r) or 0) > 0 and same(P("src"), P("o3")), f"resumed at {saved_at(r)} of {total}")
-
-d = bytearray(open(A, "rb").read()); bad = len(d) // 2; d[bad] ^= 0x55
-open(P("b.rsm"), "wb").write(d)
-r = run(P("o4"), P("b.rsm"), every=100000)
-ok("damage is caught", r.returncode == 3 and "damaged" in r.stderr)
-p = subprocess.Popen([UNPACK, "--every", "100000", "--on-error", "wait", P("o5"), P("b.rsm")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-time.sleep(base + 1); alive = p.poll() is None
-shutil.copy(A, P("tmp")); os.replace(P("tmp"), P("b.rsm")); so, se = p.communicate(timeout=60)
-ok("good copy swapped in while paused", alive and p.returncode == 0 and same(P("src"), P("o5")) and "damaged" in se)
-
-# Spoil the newer save slot: the older one must be used.
-p = subprocess.Popen([UNPACK, "--every", "4", P("o6"), A], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-time.sleep(base * 0.6); p.kill(); p.communicate()
-slots = [P("o6", ".resume", f) for f in os.listdir(P("o6", ".resume"))]
-new = max(slots, key=lambda s: struct.unpack_from("<Q", open(s, "rb").read(), 24)[0])
-with open(new, "r+b") as f:
-    f.seek(1000); f.write(b"garbage")
-r = run(P("o6"), A)
-ok("half-written save ignored", r.returncode == 0 and saved_at(r) is not None and same(P("src"), P("o6")), f"resumed at {saved_at(r)}")
-
-os.makedirs(P("small"))
-if subprocess.run(["mount", "-t", "tmpfs", "-o", f"size={total * 6 // 10}", "tmpfs", P("small")], capture_output=True).returncode == 0:
-    try:
-        p = subprocess.Popen([UNPACK, "--on-error", "wait", P("small", "o"), A], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        time.sleep(base + 1.5); alive = p.poll() is None
-        subprocess.run(["mount", "-o", f"remount,size={total * 2}", P("small")], check=True)
-        so, se = p.communicate(timeout=60)
-        ok("disk full, space freed, continued", alive and p.returncode == 0 and "No space" in se and same(P("src"), P("small", "o")))
+        p = popen(os.path.join(m, "o"), A, mode="wait"); wait_line(p, "cannot write")
+        subprocess.run(["mount", "-o", f"remount,size={TOTAL * 3}", m], check=True); p.communicate(timeout=60)
+        return check(p.returncode == 0 and same(os.path.join(m, "o")), "paused, space freed, continued")
     finally:
-        subprocess.run(["umount", "-l", P("small")])
-else:
-    print("SKIP disk full (cannot mount a small disk here)")
+        subprocess.run(["umount", "-l", m])
 
-body = b"evil"; name = b"../escape"
-head = struct.pack("<QII", 4, zlib.crc32(body), 1) + b"\x5d\0\0\x80\0" + struct.pack("<HQ", len(name), 4) + name
-open(P("evil.rsm"), "wb").write(b"RSUM1\0" + struct.pack("<II", len(head), zlib.crc32(head)) + head + bytes(8))
-r = run(P("o7"), P("evil.rsm"))
-ok("unsafe path refused", r.returncode == 1 and "unsafe" in r.stderr and not os.path.exists(P("escape")))
 
-for ev in (100000, 64, 8):
-    ts = []
-    for i in range(3):
-        shutil.rmtree(P("s"), ignore_errors=True); t = time.time(); run(P("s"), A, every=ev); ts.append(time.time() - t)
-    print(f"speed: save every {ev} MB: {min(ts):.2f}s for {total >> 20} MB")
-shutil.rmtree(T)
+def t_existing():
+    os.makedirs(P("o6")); open(P("o6", "a.txt"), "wb").write(b"mine" * (TOTAL // 4))
+    p = run(P("o6"), A); check(p.returncode == 1 and "not overwriting" in p.err and open(P("o6", "a.txt"), "rb").read(4) == b"mine", p.err)
+    p = run(P("o6"), A, more=["--overwrite"])
+    return check(p.returncode == 0 and same(P("o6")), "kept unless --overwrite; longer file cut to size")
+
+
+def t_lock():
+    p = popen(P("o7"), P("bad2.rsm"), mode="wait")
+    d = b""; wait_line(p, "damaged")
+    r = run(P("o7"), A); p.kill(); p.communicate()
+    return check(r.returncode == 1 and "another copy" in r.err, "second copy refused")
+
+
+def t_names():
+    bad = [b"../escape", b"/abs", b"a/../../b", b".resume/x", b"a//b", b"a\\..\\b"]
+    if WIN:
+        bad += [b"C:/x", b"a.txt:stream", b"NUL", b"con.txt", b"com1.log", b"x.", b"x ", b"RESUME~1/x", b".RESUME/x"]
+    for i, n in enumerate(bad):
+        make(P(f"n{i}.rsm"), [b"fine", n]); p = run(P("o8"), P(f"n{i}.rsm"))
+        check(p.returncode == 1 and "unsafe" in p.err and not os.path.exists(P("o8", "fine")), f"{n} accepted: {p.err}")
+    make(P("dup.rsm"), [b"Same", b"same" if WIN else b"Same"]); p = run(P("o8"), P("dup.rsm"))
+    check(p.returncode == 1 and "same name" in p.err, p.err)
+    os.makedirs(P("o9")); os.makedirs(P("outside")); os.symlink(P("outside"), P("o9", "d")) if not os.name == "nt" else None
+    if os.name != "nt" and not WINE:
+        make(P("ln.rsm"), [b"d/x"]); p = run(P("o9"), P("ln.rsm")); check(p.returncode == 1 and "link" in p.err, p.err)
+    return f"{len(bad)} bad names refused"
+
+
+def t_unicode_long():
+    names = ["héllo wörld.txt", "日本語/ファイル.txt", "/".join(["long folder name " + "x" * 40] * 6) + "/deep.txt"]
+    for i, n in enumerate(names):
+        f = P("uni", n); os.makedirs(os.path.dirname(f), exist_ok=True); open(f, "w").write(str(i))
+    pack("uni", "ünï.rsm"); p = run(P("öut"), P("ünï.rsm"))
+    return check(p.returncode == 0 and same(P("öut"), P("uni")), p.err or "non-English and very long paths")
+
+
+def pack(src, dst):
+    subprocess.run([sys.executable, os.path.join(HERE, "pack.py"), P(src), P(dst)], check=True, stdout=subprocess.DEVNULL)
+
+
+# Words, noise, repeats further apart than the 8 MB dictionary, odd sizes.
+os.makedirs(P("src", "sub")); os.makedirs(P("src2"))
+words = [random.randbytes(random.randint(3, 9)) for _ in range(3000)]
+text = b" ".join(random.choices(words, k=1_500_000)); noise = random.randbytes(9 << 20)
+for name, body in {"a.txt": text, "noise.bin": noise, "sub/empty": b"", "sub/one": b"x",
+                   "sub/z.bin": bytes(2 << 20) + noise + text[:7 << 20], "tail.bin": text[4096:5_000_001]}.items():
+    open(P("src", name), "wb").write(body)
+open(P("src2", "second.txt"), "wb").write(text[:300_000])
+with ThreadPoolExecutor() as ex:
+    list(ex.map(lambda a: pack(*a), [("src", "t.rsm"), ("src2", "t2.rsm")]))
+shutil.copytree(P("src"), P("both")); shutil.copy(P("src2", "second.txt"), P("both"))
+A, B = P("t.rsm"), P("t2.rsm")
+d = bytearray(open(A, "rb").read()); d[len(d) // 2] ^= 1; open(P("bad2.rsm"), "wb").write(d)
+TOTAL = sum(os.path.getsize(os.path.join(r, f)) for r, _, n in os.walk(P("src")) for f in n)
+print(f"{TOTAL >> 20} MB of test data, {' '.join(CMD)}")
+
+failed = 0
+with ThreadPoolExecutor(3) as ex:
+    jobs = [(n[2:], ex.submit(f)) for n, f in list(globals().items()) if n.startswith("t_")]
+    for name, job in jobs:
+        try:
+            print(f"PASS {name}: {job.result()}")
+        except Exception as e:
+            failed += 1; print(f"FAIL {name}: {type(e).__name__} {e}")
+shutil.rmtree(T, ignore_errors=True)
+sys.exit(failed > 0)
