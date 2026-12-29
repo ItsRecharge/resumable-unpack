@@ -9,6 +9,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CMD = [os.path.abspath(a) if os.path.exists(a) else a for a in sys.argv[1:]] or [os.path.join(HERE, "unpack")]
 WINE = "wine" in CMD[0]
 WIN = WINE or os.name == "nt"
+make_arc.ENCODER = CMD[:-1] + [os.path.join(HERE, "encode.exe" if WIN else "encode")]
 ENV = dict(os.environ, WINEDEBUG="-all")
 T = tempfile.mkdtemp(prefix="rsum")
 random.seed(7)
@@ -207,6 +208,7 @@ def t_unicode_long():
     return check(p.returncode == 0 and same(P("öut"), P("uni")), p.err or "non-English and very long paths")
 
 
+TEXT = "dict:512kb:80%:l8192:m400:s100+lzp:256kb:92%:65:h16:d1mb:s16+ppmd:8:24mb"
 FULL = "rep:4mb+exe+delta+lzma:1mb:normal:bt4:128"
 
 
@@ -223,8 +225,10 @@ def t_arc_methods():
     os.makedirs(P("srcs")); jobs = []
     for d, n, b in small:
         os.makedirs(P("srcs", d), exist_ok=True); open(P("srcs", d, n), "wb").write(b)
+    small.append(("", "prose.txt", prose[:900_001])); open(P("srcs", "prose.txt"), "wb").write(small[-1][2])
     os.makedirs(P("srcs", "emptydir"))
-    methods = ["storing", "lzma:64kb:fast:32", "lzma:1mb:max:lc0:lp2:pb1", "rep:1mb", "rep:64kb+lzma:1mb", "delta", "exe", "exe+rep:256kb+lzma:1mb", "rep:96kb+rep:1mb", "delta+exe+storing", FULL]
+    methods = ["storing", "lzma:64kb:fast:32", "lzma:1mb:max:lc0:lp2:pb1", "rep:1mb", "rep:64kb+lzma:1mb", "delta", "exe", "exe+rep:256kb+lzma:1mb", "rep:96kb+rep:1mb", "delta+exe+storing", FULL,
+               "dict:300kb", "lzp:8mb:64:h18", "lzp:200kb:20:h10:d32kb:s40", "ppmd:16:8mb", "ppmd:4:300kb", "ppmd:6:300kb:r", "ppmd:40:2mb", "ppmd:2:3000b", TEXT]
     for i, m in enumerate(methods):
         make_arc.make(P(f"m{i}.arc"), [[(m, small[:3]), ("storing", [("", "emptydir", None)])], [(m, small[3:])]])
         p = run(P(f"am{i}"), P(f"m{i}.arc")); check(p.returncode == 0 and same(P(f"am{i}"), P("srcs")) and os.path.isdir(P(f"am{i}", "emptydir")), f"{m}: {p.err}")
@@ -234,17 +238,25 @@ def t_arc_methods():
     return f"{len(methods)} method chains"
 
 
-def t_arc_kill():
+def kill_arc(out, arc, src, rounds=8, most=4):
     kills = 0
-    for i in range(8):
-        p = popen(P("a2"), ARC, every=1)
+    for i in range(rounds):
+        p = popen(out, arc, every=1)
         try:
-            wait_saved(P("a2"), newest(P("a2"))[0] + random.randint(2, 4)); time.sleep(random.uniform(0, .03))
+            wait_saved(out, newest(out)[0] + random.randint(2, most)); time.sleep(random.uniform(0, .03))
             p.kill(); kills += p.wait() != 0
         finally:
             p.kill(); p.communicate()
-    p = run(P("a2"), ARC)
-    return check(p.returncode == 0 and kills >= 5 and (saved_at(p) or 0) > 0 and same(P("a2")), f"{kills} kills, last resume at {saved_at(p)}, {p.err}")
+    p = run(out, arc)
+    return check(p.returncode == 0 and kills >= 5 and (saved_at(p) or 0) > 0 and same(out, src), f"{kills} kills, last resume at {saved_at(p)}, {p.err}")
+
+
+def t_arc_kill():
+    return kill_arc(P("a2"), ARC, P("src"))
+
+
+def t_text_kill():
+    return kill_arc(P("a7"), ARCT, P("srct"), 6, 3)
 
 
 def t_arc_damage():
@@ -263,28 +275,39 @@ def t_arc_damage():
 
 
 def t_arc_unsupported():
-    f = files_of(P("src2")); make_arc.make(P("un.arc"), [[("storing", f), ("ppmd:8:1mb", [("", "other", b"zz")])]])
-    p = run(P("a5"), P("un.arc")); check(p.returncode == 1 and "ppmd" in p.err and not os.path.exists(P("a5", "second.txt")), p.err)
+    f = files_of(P("src2")); make_arc.make(P("un.arc"), [[("storing", f), ("grzip:8mb", [("", "other", b"zz")])]])
+    p = run(P("a5"), P("un.arc")); check(p.returncode == 1 and "grzip" in p.err and not os.path.exists(P("a5", "second.txt")), p.err)
     p = run(P("a5"), P("un.arc"), more=["--skip-unsupported"]); check(p.returncode == 0 and same(P("a5"), P("src2")), p.err)
     make_arc.make(P("esc.arc"), [[("storing", [("../up", "x", b"1")])]]); p = run(P("a6"), P("esc.arc"))
     return check(p.returncode == 1 and "unsafe" in p.err, "named, refused, or skipped on request")
 
 
-def t_arc_fuzz():
-    rnd = random.Random(3); f = [("d", "a", text[:60_000]), ("", "b", bytes(5000) + noise[:9000])]
-    make_arc.make(P("fz.arc"), [[(FULL.replace("lzma:1mb:normal:bt4:128", "storing"), f)]]); good = open(P("fz.arc"), "rb").read(); caught, n = 0, 40 if WINE else 150
-    p = run(P("fgood"), P("fz.arc")); check(p.returncode == 0, "undamaged archive must work: " + p.err)
+def fuzz(t, *methods):
+    rnd = random.Random(3); f = [("d", "a", prose[:60_000]), ("", "b", bytes(5000) + noise[:9000] + prose[:30_000])]
+    caught, n = 0, 40 if WINE else 150
+    goods = []
+    for m in methods:
+        make_arc.make(P(t + ".arc"), [[(m, f)]]); goods.append(open(P(t + ".arc"), "rb").read())
+        p = run(P(t + "good"), P(t + ".arc"), more=["--overwrite"]); check(p.returncode == 0, "undamaged archive must work: " + p.err)
     for i in range(n):
-        d = bytearray(good)
+        d = bytearray(goods[i % len(goods)])
         for _ in range(rnd.randint(1, 3)):
             d[rnd.randrange(len(d))] = rnd.choice((0, 1, 127, 255, rnd.randrange(256)))
-        if i % 10 == 0:
+        if i % 11 == 0:
             d = d[:rnd.randrange(len(d))]
-        open(P(f"fz{i}.arc"), "wb").write(d); p = run(P(f"fo{i}"), P(f"fz{i}.arc"))
+        open(P(f"{t}{i}.arc"), "wb").write(d); p = run(P(f"{t}o{i}"), P(f"{t}{i}.arc"))
         check(p.returncode in (0, 1, 3), f"crashed with {p.returncode} on {i}: {p.err[-300:]}"); caught += p.returncode != 0
         if p.returncode == 0:
-            check(open(P(f"fo{i}", "b"), "rb").read() == f[1][2] and open(P(f"fo{i}", "d", "a"), "rb").read() == f[0][2], f"wrong output accepted on {i}")
+            check(open(P(f"{t}o{i}", "b"), "rb").read() == f[1][2] and open(P(f"{t}o{i}", "d", "a"), "rb").read() == f[0][2], f"wrong output accepted on {i}")
     return f"{n} corrupted archives, {caught} rejected, no crash or wrong output"
+
+
+def t_arc_fuzz():
+    return fuzz("fz", FULL.replace("lzma:1mb:normal:bt4:128", "storing"))
+
+
+def t_text_fuzz():
+    return fuzz("ft", "dict:40kb", "lzp:50kb:20:h10:d32kb:s16", "ppmd:8:1mb", "ppmd:20:100kb:r", "dict:1mb+lzp:1mb:30:h12+ppmd:6:1mb")
 
 
 def pack(src, dst):
@@ -295,6 +318,12 @@ def pack(src, dst):
 os.makedirs(P("src", "sub")); os.makedirs(P("src2"))
 words = [random.randbytes(random.randint(3, 9)) for _ in range(3000)]
 text = b" ".join(random.choices(words, k=1_500_000)); noise = random.randbytes(9 << 20)
+vocab = ["".join(random.choices("etaoinshrdlucmfwypvbgkjqxz", range(26, 0, -1), k=random.randint(2, 11))) for _ in range(4000)]
+prose = " ".join(random.choices(vocab, [9000 // (i + 9) for i in range(4000)], k=2_700_000)).replace(" the", ".\nThe").encode()
+parts = []   # passages that come back later, near and far
+for i in range(0, len(prose), 5000):
+    j = random.randrange(max(0, i - (1 << random.randint(12, 23))), i + 1); parts += [prose[i:i + 5000], prose[j:j + random.randint(10, 1500)]]
+prose = b"".join(parts)
 for name, body in {"a.txt": text, "noise.bin": noise, "sub/empty": b"", "sub/one": b"x",
                    "sub/z.bin": bytes(2 << 20) + noise + text[:7 << 20], "tail.bin": text[4096:5_000_001]}.items():
     open(P("src", name), "wb").write(body)
@@ -304,6 +333,8 @@ with ThreadPoolExecutor() as ex:
 shutil.copytree(P("src"), P("both")); shutil.copy(P("src2", "second.txt"), P("both"))
 A, B = P("t.rsm"), P("t2.rsm")
 ARC = P("t.arc"); fs = files_of(P("src"))
+os.makedirs(P("srct")); open(P("srct", "long.txt"), "wb").write(prose); open(P("srct", "zero.txt"), "wb").write(bytes(300_000) + prose[:2_000_000])
+ARCT = P("text.arc"); make_arc.make(ARCT, [[(TEXT, files_of(P("srct")))]])
 make_arc.make(ARC, [[(FULL, fs[:4])], [("exe+rep:1mb+lzma:1mb", fs[4:])]])
 d = bytearray(open(A, "rb").read()); d[len(d) // 2] ^= 1; open(P("bad2.rsm"), "wb").write(d)
 TOTAL = sum(os.path.getsize(os.path.join(r, f)) for r, _, n in os.walk(P("src")) for f in n)

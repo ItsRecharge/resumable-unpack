@@ -17,13 +17,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64
-      - run: make unpack windows
+      - run: make -j4 unpack windows encode encode.exe
       - name: Test on Linux
         run: sudo python3 tests/test.py ./unpack   # root is for the full-disk test
       - uses: actions/upload-artifact@v7
         with:
           name: windows-programs
-          path: "*.exe"
+          path: |
+            unpack.exe
+            ResumableUnpack.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-encoder
+          path: encode.exe
           if-no-files-found: error
 
   windows:
@@ -37,6 +44,9 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: windows-programs
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-encoder
       - name: Let Python itself use long paths
         run: Set-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem LongPathsEnabled 1
       - name: Test the command-line program

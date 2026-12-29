@@ -78,7 +78,7 @@ make_arc.make(good, [[("lzma:1mb:normal:bt4:32", [("", n, b) for n, b in data.it
 d = bytearray(open(good, "rb").read()); d[len(d) * 3 // 4] ^= 0x55; open(bad, "wb").write(d)
 part, skip = os.path.join(T, "part.arc"), os.path.join(T, "skip.arc")
 shutil.copy(good, part)
-make_arc.make(skip, [[("storing", [("", n, b) for n, b in data.items()]), ("ppmd:8:1mb", [("", "other", b"zz")])]])
+make_arc.make(skip, [[("storing", [("", n, b) for n, b in data.items()]), ("grzip:8mb", [("", "other", b"zz")])]])
 
 p, h = launch(part)
 press(h, START); until("Pause", lambda: U.IsWindowEnabled(U.GetDlgItem(h, PAUSE))); time.sleep(1); press(h, PAUSE)

@@ -25,7 +25,7 @@ To build them on Linux, install mingw-w64 and run `make windows`.
 
 | Works, with full save and resume | Not yet |
 |---|---|
-| `storing`, `lzma`, `rep`, `delta`, `exe`, in any combination | `ppmd`, `dict`, `lzp`, `tor`, `grzip`, `mm`, `tta`, `4x4`, `srep`, encryption |
+| `storing`, `lzma`, `ppmd`, `dict`, `lzp`, `rep`, `delta`, `exe`, in any combination | `tor`, `grzip`, `mm`, `tta`, `4x4`, `srep`, encryption, `ppmd` in mode `r2` |
 
 If an archive needs something unsupported, you are told what before anything
 is unpacked, and can choose to unpack the rest. Programs that an archive's
@@ -36,8 +36,10 @@ unpacking a file. After you replace the archive, work continues from the last
 save, or from the start of that solid block if the save was affected.
 
 File times, comments and recovery records are ignored. Expect to need disk
-space for two saves, each about as large as the LZMA dictionary, while
-unpacking.
+space for two saves while unpacking, each about as large as the LZMA
+dictionary. For `ppmd` it can be up to the memory size in the method, such as
+384 MB for `ppmd:16:384mb`, if the files are large enough to fill it. That much
+memory is needed as well.
 
 ## Making .rsm archives
 
@@ -67,5 +69,6 @@ programs it built can be downloaded from that run's page.
 
 - `pack.py` needs Python, reads all input into memory and finds duplicates
   only on 4 KiB boundaries.
-- No license chosen yet for this project's own code. `lzma/` is from the
-  LZMA SDK by Igor Pavlov (public domain).
+- No license chosen yet for this project's own code. `lzma/` and
+  `tests/encode/Ppmd8Enc.c` are from the LZMA SDK and 7-Zip by Igor Pavlov
+  (public domain).

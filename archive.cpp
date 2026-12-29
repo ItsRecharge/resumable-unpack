@@ -50,8 +50,8 @@ struct Memory : Sink { vector<u8> b; u64 most; void write(const u8* p, size_t n)
 
 static vector<u8> control(File& f, const string& path, const string& method, u64 pos, u64 orig, u64 comp, u32 crc) {
   if (orig > (1u << 30) || comp > (1u << 30)) throw err(path + ": damaged file list");
-  string missing; if (!makeFreeArc(method, nullptr, nullptr, missing)) throw err(path + ": the file list itself uses " + missing + ", which is not supported");
-  Memory out; out.most = orig; Chain c; makeFreeArc(method, [&](u64 q, u8* p, size_t n) { memcpy(p, &out.b[(size_t)q], n); }, &c, missing); c.connect(&out);
+  string missing; if (!makeFreeArc(method, orig, nullptr, nullptr, missing)) throw err(path + ": the file list itself uses " + missing + ", which is not supported");
+  Memory out; out.most = orig; Chain c; makeFreeArc(method, orig, [&](u64 q, u8* p, size_t n) { memcpy(p, &out.b[(size_t)q], n); }, &c, missing); c.connect(&out);
   vector<u8> in((size_t)comp); readAll(f, in.data(), in.size(), pos, path);
   try { c.first->write(in.data(), in.size()); c.first->finish(); } catch (DataError&) { throw err(path + ": damaged file list"); }
   if (out.b.size() != orig || crc32(0, out.b.data(), out.b.size()) != crc) throw err(path + ": damaged file list");

@@ -1,4 +1,5 @@
-unpack
+/unpack
+/encode
 *.exe
 *.o
 __pycache__/

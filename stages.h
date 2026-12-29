@@ -51,5 +51,6 @@ std::unique_ptr<Stage> makeLzma(const u8 props[5]);
 std::unique_ptr<Stage> makeRepeats(ReadBack back);           // second stage of .rsm
 
 // Builds the chain for a FreeArc method such as "rep:64mb+exe+delta+lzma:16mb".
+// `size` is how much the whole chain should produce.
 // Names what is missing and returns false if any part is unsupported.
-bool makeFreeArc(const std::string& method, ReadBack back, Chain* chain, std::string& missing);
+bool makeFreeArc(const std::string& method, u64 size, ReadBack back, Chain* chain, std::string& missing);

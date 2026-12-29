@@ -1,5 +1,7 @@
-"""Writes simple FreeArc archives for the tests: storing, lzma, rep, delta and exe."""
-import lzma, re, struct, zlib
+"""Writes simple FreeArc archives for the tests."""
+import lzma, os, re, struct, subprocess, tempfile, zlib
+
+ENCODER = []   # command for tests/encode, needed for ppmd, lzp and dict
 
 
 def num(v):
@@ -17,8 +19,8 @@ def lzma_filter(spec):
 
 
 def size(s):
-    n, u = re.fullmatch(r"(\d+)([kmg])b", s).groups()
-    return int(n) << {"k": 10, "m": 20, "g": 30}[u]
+    n, u = re.fullmatch(r"(\d+)([kmg]?)b", s).groups()
+    return int(n) << {"": 0, "k": 10, "m": 20, "g": 30}[u]
 
 
 def raw(data, filters):
@@ -81,6 +83,16 @@ def enc_delta(data, block=1 << 20):
     return b"".join(out)
 
 
+def helper(data, *args):
+    with tempfile.TemporaryDirectory() as t:
+        a, b = os.path.join(t, "a"), os.path.join(t, "b")
+        with open(a, "wb") as f:
+            f.write(data)
+        subprocess.run([*ENCODER, *map(str, args), a, b], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(b, "rb") as f:
+            return f.read()
+
+
 def encode(data, method):
     for m in method.split("+"):
         n = m.split(":")[0]
@@ -90,6 +102,14 @@ def encode(data, method):
             data = enc_delta(data)
         elif n == "exe":
             data = enc_exe(data)
+        elif n == "dict":
+            data = helper(data, "dict", size(m.split(":")[1]))
+        elif n == "lzp":        # lzp:BLOCK:MINLEN:hBITS[:dBARRIER:sFARLEN]
+            a = [x for x in m.split(":") if "%" not in x]
+            data = helper(data, "lzp", size(a[1]), a[2], a[3][1:], size(a[4][1:]) if len(a) > 4 else 0x7FFFFFFF, a[5][1:] if len(a) > 5 else 32)
+        elif n == "ppmd":       # ppmd:ORDER:MEMORY[:r]
+            a = m.split(":")
+            data = helper(data, "ppmd", a[1], size(a[2]), int(a[3:] == ["r"]))
         elif n == "lzma":
             data = raw(data, [lzma_filter(m)])
     return data

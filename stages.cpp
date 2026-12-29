@@ -4,6 +4,7 @@
 #include <cstring>
 #include "lzma/LzmaDec.h"
 #include "lzma/Bra.h"
+#include "lzma/Ppmd8.h"
 using std::string; using std::vector;
 
 struct CrcTable {
@@ -227,6 +228,129 @@ struct Exe : Stage {
   void load(StateReader& r) override { r.buffer(buf); r.get(pos); r.get(mask); }
 };
 
+// Blocks that are decoded in memory as a whole: a length, then the data. A
+// negative length marks a block stored as it is.
+struct Blocks : Records {
+  u64 limit; vector<u8> out;
+  Blocks(u64 blockSize) : limit(blockSize) {}
+  virtual void decode(const u8* p, size_t n) = 0;    // fills `out`, at most `limit` bytes
+  bool record() override {
+    int32_t len = (int32_t)le32(in.data()); u64 n = len < 0 ? 0 - (int64_t)len : len;
+    if (need == 4 && n) { if (n > limit) throw DataError("the compressed data is damaged"); need = 4 + n; in.reserve((size_t)need); return false; }
+    if (len < 0) next->write(in.data() + 4, (size_t)n);
+    else { out.clear(); decode(in.data() + 4, (size_t)n); if (!out.empty()) next->write(out.data(), out.size()); }
+    return true;
+  }
+  void finish() override { if (!in.empty()) throw DataError("the compressed data ends too early"); next->finish(); }
+  u64 stateSize() override { return limit + 64; }
+};
+
+// dict: frequent words replaced by one or two bytes. Each block starts with its words.
+struct Dict : Blocks {
+  using Blocks::Blocks;
+  void decode(const u8* p, size_t n) override {
+    const u8* end = p + n; vector<u8> text; struct Word { u32 at, len; }; Word one[256] = {}; vector<Word> two(65536, Word{0, 0}); bool pair[256];
+    auto get = [&]() -> u8 { if (p == end) throw DataError("the compressed data is damaged"); return *p++; };
+    for (int i = 0; i < 256; i++) { one[i].len = get(); pair[i] = one[i].len == 1; }   // 1: first byte of a pair
+    for (int i = 0; i < 256; i++) if (pair[i]) for (int j = 0; j < 256; j++) two[i * 256 + j].len = get();
+    for (int i = 0; i < 256; i++) if (!pair[i]) { one[i].at = (u32)text.size(); for (u32 k = 0; k < one[i].len; k++) text.push_back(get()); }
+    u8 sep = get(); size_t prev = SIZE_MAX;
+    for (int i = 0; i < 256; i++) if (pair[i]) for (int j = 0; j < 256; j++) {   // each begins like the one before it
+      Word& w = two[i * 256 + j]; u32 shared = w.len; w.at = (u32)text.size();
+      if (shared && prev == SIZE_MAX) throw DataError("the compressed data is damaged");
+      for (u32 k = 0; k < shared; k++) { u8 c = text[prev + k]; text.push_back(c); }
+      for (u8 c; (c = get()) != sep;) text.push_back(c);
+      w.len = (u32)text.size() - w.at; prev = w.at;
+    }
+    u8 prefix = get(); pair[prefix] = true;   // marks a byte that stands for itself
+    for (int j = 0; j < 256; j++) { two[prefix * 256 + j] = {(u32)text.size(), 1}; text.push_back((u8)j); }
+    while (p < end) {
+      u8 c = *p++; const Word* w = &one[c];
+      if (pair[c]) w = &two[c * 256 + get()];
+      else if (!w->len) { if (out.size() == limit) throw DataError("the compressed data is damaged"); out.push_back(c); continue; }
+      if (w->len > limit - out.size()) throw DataError("the compressed data is damaged");
+      out.insert(out.end(), text.begin() + w->at, text.begin() + w->at + w->len);
+    }
+  }
+};
+
+// lzp: a flag byte says "copy from where these last 4 bytes were seen before".
+// Copy lengths are read backwards from the end of the block.
+struct Lzp : Blocks {
+  u32 minLen, minFar, bits; u64 farAway;
+  Lzp(u64 blockSize, u32 len, u32 hashBits, u64 barrier, u32 farLen) : Blocks(blockSize), minLen(len), minFar(farLen), bits(hashBits), farAway(barrier) {}
+  void decode(const u8* p, size_t n) override {
+    if (n < 13 || limit < 13) throw DataError("the compressed data is damaged");
+    const u8 *end = p + n; out.resize((size_t)limit); u8* o = out.data(); size_t at = 12, most = out.size();
+    const u32 mask = (1u << bits) - 1; vector<u32> seen((size_t)1 << bits, 5); u32 gap = 1, wait = 1;
+    auto slot = [&](size_t q) { u32 c = le32(o + q - 4); return (c + 5 * (c >> 17 | c << 15) + 3 * le32(o + q - 5)) & mask; };
+    memcpy(o, p, 12); p += 12;
+    do {
+      u32 h = slot(at); size_t from = seen[h];
+      if (!--wait) { seen[h] = (u32)at; wait = gap; }
+      u8 c = *p++;
+      if (c != 0xB5 || le32(o + at - 4) != le32(o + from - 4) || (p < end ? *--end : throw DataError("the compressed data is damaged")) == 255) {
+        if (at == most) throw DataError("the compressed data is damaged");
+        o[at++] = c; continue;
+      }
+      seen[h] = (u32)at; if (at - from > (u64)(gap + 1) << bits && gap < 7) gap++;
+      u64 len = (at - from > farAway ? minFar : minLen) - 1;
+      while (!*end) { if (p >= end) throw DataError("the compressed data is damaged"); len += 254; end--; }
+      len += *end; if (len > most - at) throw DataError("the compressed data is damaged");
+      for (u32 k = 2 * gap + 2; len; len--) { if (!--k) { k = 2 * gap + 1; seen[slot(at)] = (u32)at; } o[at++] = o[from++]; }
+    } while (p < end);
+    out.resize(at);
+  }
+};
+
+// ppmd: PPMd variant I. The decoder pulls its input, so it only runs while
+// there is more waiting than a single byte of output could use.
+struct Ppmd : Stage {
+  struct Source { IByteIn vt; const u8 *p, *end; u32 over; } src;
+  CPpmd8 m; vector<u8> in; u8 started = 0, ended = 0; u64 most;
+  static_assert(sizeof(void*) == 8, "saved positions need a 64-bit build");
+  static Byte read(IByteInPtr p) { Source* s = (Source*)(void*)p; if (s->p < s->end) return *s->p++; s->over++; return 0; }
+  Ppmd(u32 order, u32 mem, u32 restore, u64 mostState) : most(mostState) {
+    memset(&m, 0, sizeof m); Ppmd8_Construct(&m); src.vt.Read = read; src.p = src.end = nullptr; src.over = 0; m.Stream.In = &src.vt;
+    if (!Ppmd8_Alloc(&m, mem, &g_alloc)) throw std::runtime_error("not enough memory: ppmd needs " + std::to_string(mem >> 20) + " MB");
+    Ppmd8_Init(&m, order, restore);
+  }
+  ~Ppmd() { Ppmd8_Free(&m, &g_alloc); }
+  void run(size_t spare) {
+    enum { N = 1 << 16 }; u8 b[N]; size_t n = 0; src.p = in.data(); src.end = src.p + in.size();
+    while (!ended && (size_t)(src.end - src.p) >= spare) {
+      if (!started) { if (!Ppmd8_Init_RangeDec(&m)) throw DataError("the compressed data is damaged"); started = 1; }
+      int c = Ppmd8_DecodeSymbol(&m);
+      if (c == PPMD8_SYM_END) { ended = 1; break; }
+      if (c < 0) throw DataError("the compressed data is damaged");
+      if (src.over) throw DataError("the compressed data ends too early");
+      b[n++] = (u8)c; if (n == N) { next->write(b, n); n = 0; }
+    }
+    if (n) next->write(b, n);
+    in.erase(in.begin(), in.begin() + (src.p - in.data()));
+  }
+  void write(const u8* p, size_t n) override { if (ended) return; in.insert(in.end(), p, p + n); run(1024); }
+  void finish() override { run(0); if (!ended) throw DataError("the compressed data ends too early"); next->finish(); }
+  u64 stateSize() override { return std::min<u64>(most, m.Size) + sizeof m + 4096; }
+  // The model's memory has two gaps that hold nothing; those are left out.
+  template <class F> void memory(F f) { f(m.Base, m.Text); f(m.UnitsStart, m.LoUnit); f(m.HiUnit, m.Base + m.AlignOffset + m.Size); }
+  template <class F> static void pointers(CPpmd8& c, F f) { f(c.MinContext); f(c.MaxContext); f(c.FoundState); f(c.LoUnit); f(c.HiUnit); f(c.Text); f(c.UnitsStart); }
+  void save(StateWriter& w) override {
+    CPpmd8 c = m; c.Base = nullptr; c.Stream.In = nullptr;
+    pointers(c, [&](auto& p) { u64 at = p ? (u64)((Byte*)p - m.Base) : ~0ull; w.put(at); p = nullptr; });
+    w.put(c); w.put(started); w.put(ended); w.buffer(in);
+    memory([&](Byte* a, Byte* z) { w.bytes(a, z - a); });
+  }
+  void load(StateReader& r) override {
+    u64 at[7]; r.bytes(at, sizeof at); CPpmd8 c; r.get(c); u64 all = (u64)m.AlignOffset + m.Size; int i = 0; bool ok = c.Size == m.Size && c.AlignOffset == m.AlignOffset && c.MaxOrder == m.MaxOrder && c.RestoreMethod == m.RestoreMethod;
+    pointers(c, [&](auto& p) { u64 v = at[i++]; ok = ok && (v <= all || !~v); p = ok && ~v ? (typename std::remove_reference<decltype(p)>::type)(void*)(m.Base + v) : nullptr; });
+    if (!ok || !c.Text || c.Text > c.UnitsStart || c.UnitsStart > c.LoUnit || c.LoUnit > c.HiUnit) throw std::runtime_error("bad saved state");
+    c.Base = m.Base; c.Stream.In = &src.vt; m = c;
+    r.get(started); r.get(ended); r.buffer(in);
+    memory([&](Byte* a, Byte* z) { r.bytes(a, z - a); });
+  }
+};
+
 // "64mb", "497kb", "244b", or a bare power of two.
 static bool parseSize(const string& s, u64& v, bool bare) {
   size_t i = 0; v = 0;
@@ -265,7 +389,59 @@ static bool lzmaProps(const vector<string>& a, u8 out[5]) {
   return true;
 }
 
-bool makeFreeArc(const string& method, ReadBack back, Chain* chain, string& missing) {
+static u32 value(const string& s) { return (u32)strtoul(s.c_str(), nullptr, 10); }
+static bool percent(const string& s) { return s.size() > 1 && s.back() == '%' && number(s.substr(0, s.size() - 1), 0); }
+static const u64 kMaxBlock = 2047u << 20;
+
+static bool makeDict(const vector<string>& a, bool make, u64 total, std::unique_ptr<Stage>& s) {
+  u64 block = 64 << 20, v;
+  for (size_t i = 1; i < a.size(); i++) {   // the rest only matters when compressing
+    const string& p = a[i];
+    if (p == "p" || p == "f" || percent(p) || number(p, 0) || (p.find_first_of("clmsr") == 0 && number(p, 1))) continue;
+    if (!parseSize(p[0] == 'b' ? p.substr(1) : p, v, p[0] == 'b')) return false;
+    block = v;
+  }
+  if (!block || block > kMaxBlock) return false;
+  if (make) s.reset(new Dict(std::min(block, total)));
+  return true;
+}
+static bool makeLzp(const vector<string>& a, bool make, u64 total, std::unique_ptr<Stage>& s) {
+  u64 block = 8 << 20, barrier = 0x7FFFFFFF, v; u32 len = 64, bits = 18, farLen = 32;
+  for (size_t i = 1; i < a.size(); i++) {
+    const string& p = a[i];
+    if (percent(p)) continue;
+    if (number(p, 0)) len = value(p);
+    else if (p[0] == 'l' && number(p, 1)) len = value(p.substr(1));
+    else if (p[0] == 'h' && number(p, 1)) bits = value(p.substr(1));
+    else if (p[0] == 's' && number(p, 1)) farLen = value(p.substr(1));
+    else if (p[0] == 'd' && parseSize(p.substr(1), v, true)) barrier = v;
+    else if (parseSize(p[0] == 'b' ? p.substr(1) : p, v, p[0] == 'b')) block = v;
+    else return false;
+  }
+  if (!block || block > kMaxBlock || !len || !farLen || len > kMaxBlock || farLen > kMaxBlock || !bits || bits > 28) return false;
+  if (make) s.reset(new Lzp(std::min(block, total), len, bits, barrier, farLen));
+  return true;
+}
+static bool makePpmd(const vector<string>& a, bool make, u64 total, std::unique_ptr<Stage>& s) {
+  u64 mem = 48 << 20, v; u32 order = 10, restore = 0;
+  for (size_t i = 1; i < a.size(); i++) {
+    string p = a[i]; if (p.compare(0, 3, "mem") == 0) p = p.substr(2);
+    if (number(p, 0)) order = value(p);
+    else if (p == "r") restore = 1;
+    else if (p[0] == 'r' && number(p, 1)) restore = value(p.substr(1));
+    else if (p[0] == 'o' && number(p, 1)) order = value(p.substr(1));
+    else if (parseSize(p[0] == 'm' ? p.substr(1) : p, v, p[0] == 'm')) mem = v;
+    else return false;
+  }
+  // Mode 2 differs between versions of PPMd, so it is not attempted.
+  if (order < 2 || order > PPMD8_MAX_ORDER || restore > 1 || mem < (1 << 11) || mem > 0xFFFFFFFFu - 12 * 3) return false;
+  if (make) s.reset(new Ppmd(order, (u32)mem, restore, (total + 4096) * 16 * (order + 2)));
+  return true;
+}
+
+bool makeFreeArc(const string& method, u64 size0, ReadBack back, Chain* chain, string& missing) {
+  // Upper limit for what passes between stages: filters can add a little to the final size.
+  u64 total = size0 + size0 / 8 + (1 << 20);
   vector<string> parts = split(method, '+'); missing.clear();
   auto want = [&](const string& p) { if (missing.find(p) == string::npos) missing += (missing.empty() ? "" : ", ") + p; };
   // The method lists stages as they were applied, so decode from the right.
@@ -275,10 +451,13 @@ bool makeFreeArc(const string& method, ReadBack back, Chain* chain, string& miss
     if (n == "storing" || n == "tempfile") continue;
     if (n == "lzma" && lzmaProps(a, props)) { if (chain) s = makeLzma(props); }
     else if (n == "rep") { for (size_t k = 1; k < a.size(); k++) { u64 v; if (parseSize(a[k][0] == 'b' ? a[k].substr(1) : a[k], v, false)) { size = v; break; } } if (chain) s.reset(new Rep(size, last, back)); }
+    else if (n == "dict" && makeDict(a, chain, total, s)) {}
+    else if (n == "lzp" && makeLzp(a, chain, total, s)) {}
+    else if (n == "ppmd" && makePpmd(a, chain, total, s)) {}
     else if (n == "delta") { if (chain) s.reset(new Delta); }
     else if (n == "exe") { if (chain) s.reset(new Exe); }
     else { size_t cut = n.find('/'); string base = n.substr(0, cut);
-      want(base.compare(0, 3, "aes") == 0 || base.compare(0, 8, "blowfish") == 0 || base.compare(0, 7, "serpent") == 0 || base.compare(0, 7, "twofish") == 0 ? "encryption (" + base + ")" : n == "lzma" ? parts[i] : n); continue; }
+      want(base.compare(0, 3, "aes") == 0 || base.compare(0, 8, "blowfish") == 0 || base.compare(0, 7, "serpent") == 0 || base.compare(0, 7, "twofish") == 0 ? "encryption (" + base + ")" : n == "lzma" || n == "dict" || n == "lzp" || n == "ppmd" ? parts[i] : n); continue; }
     if (chain) chain->stages.push_back(std::move(s));
   }
   return missing.empty();

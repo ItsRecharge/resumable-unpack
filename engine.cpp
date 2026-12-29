@@ -89,7 +89,7 @@ struct Unpacker {
   void checkMethods() {
     vector<Block> keep; string missing; size_t files = 0;
     for (auto& b : arc.blocks) {
-      string m; if (arc.rsm || makeFreeArc(b.method, nullptr, nullptr, m)) { keep.push_back(b); continue; }
+      string m; if (arc.rsm || makeFreeArc(b.method, 0, nullptr, nullptr, m)) { keep.push_back(b); continue; }
       files += b.files.size(); if (missing.find(m) == string::npos) missing += (missing.empty() ? "" : ", ") + m;
     }
     if (missing.empty()) return;
@@ -136,7 +136,7 @@ struct Unpacker {
   void buildChain(size_t i) {
     chain = Chain(); u64 base = blockStart[i]; ReadBack back = [this, base](u64 at, u8* p, size_t n) { out.read(base + at, p, n); }; string m;
     if (arc.rsm) { chain.stages.push_back(makeLzma(arc.props)); chain.stages.push_back(makeRepeats(back)); }
-    else makeFreeArc(arc.blocks[i].method, back, &chain, m);
+    else makeFreeArc(arc.blocks[i].method, blockStart[i + 1] - base, back, &chain, m);
     chain.connect(&out);
   }
   void startBlock(size_t i) {
@@ -199,7 +199,7 @@ struct Unpacker {
       try {
         if (!in.isOpen()) openArchive();
         if (!arc.rsm) {
-          b.resize((size_t)std::min<u64>(256 << 10, k.size - inPos)); used = b.size(); if (b.empty()) return false;
+          b.resize((size_t)std::min<u64>(64 << 10, k.size - inPos)); used = b.size(); if (b.empty()) return false;
           readAll(in, b.data(), b.size(), k.pos + inPos, path); return true;
         }
         u32 h[2]; readAll(in, h, 8, k.pos + inPos, path); used = 8 + (u64)h[0];
