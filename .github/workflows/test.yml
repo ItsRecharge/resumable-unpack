@@ -1,0 +1,45 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64
+      - run: make unpack windows
+      - name: Test on Linux
+        run: sudo python3 tests/test.py ./unpack   # root is for the full-disk test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-programs
+          path: "*.exe"
+          if-no-files-found: error
+
+  windows:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-programs
+      - name: Let Python itself use long paths
+        run: Set-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem LongPathsEnabled 1
+      - name: Test the command-line program
+        run: python tests/test.py ./unpack.exe
+      - name: Test the window
+        run: python tests/test_gui.py ./ResumableUnpack.exe

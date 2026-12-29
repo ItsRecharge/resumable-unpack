@@ -15,7 +15,7 @@ string narrow(const wstring& w) {
 // Full path with the \\?\ prefix, so paths over 260 characters work.
 static wstring native(const string& p) {
   wstring w = widen(p);
-  if (w.compare(0, 4, L"\\\\?\\") == 0) return w;
+  if (w.compare(0, 4, L"\\\\?\\") == 0) { for (auto& c : w) if (c == L'/') c = L'\\'; return w; }
   DWORD n = GetFullPathNameW(w.c_str(), 0, nullptr, nullptr);
   if (!n) return w;
   wstring f(n, 0); f.resize(GetFullPathNameW(w.c_str(), n, &f[0], nullptr));

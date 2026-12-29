@@ -16,8 +16,9 @@ P = lambda *a: os.path.join(T, *a)
 
 
 def popen(out, *arcs, every=8, mode="quit", more=()):
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     return subprocess.Popen([*CMD, "--every", str(every), "--on-error", mode, *more, out, *arcs], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=ENV)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=ENV, creationflags=flags)
 
 
 def run(*a, **k):
@@ -102,9 +103,9 @@ def t_kill():
 
 
 def t_stop():
-    if WIN:
+    if WINE:
         return "skipped: no Ctrl+C from here"
-    p = popen(P("o3"), A, every=2); wait_saved(P("o3"), 4); p.send_signal(signal.SIGINT); p.communicate()
+    p = popen(P("o3"), A, every=2); wait_saved(P("o3"), 4); p.send_signal(signal.CTRL_BREAK_EVENT if WIN else signal.SIGINT); p.communicate()
     r = run(P("o3"), A)
     return check(p.returncode == 3 and (saved_at(r) or 0) > 0 and same(P("o3")), f"resumed at {saved_at(r)}")
 
@@ -126,8 +127,10 @@ def t_torn():
 
 
 def t_full():
+    if os.name == "nt":
+        return full_windows()
     m = P("small"); os.makedirs(m)
-    if os.name == "nt" or subprocess.run(["mount", "-t", "tmpfs", "-o", f"size={TOTAL * 6 // 10 + (18 << 20)}", "tmpfs", m], capture_output=True).returncode:
+    if subprocess.run(["mount", "-t", "tmpfs", "-o", f"size={TOTAL * 6 // 10 + (18 << 20)}", "tmpfs", m], capture_output=True).returncode:
         return "skipped: cannot make a small disk here"
     try:
         p = popen(os.path.join(m, "o"), A, mode="wait"); wait_line(p, "cannot write")
@@ -135,6 +138,36 @@ def t_full():
         return check(p.returncode == 0 and same(os.path.join(m, "o")), "paused, space freed, continued")
     finally:
         subprocess.run(["umount", "-l", m])
+
+
+def diskpart(script):
+    with open(P("dp.txt"), "w") as f:
+        f.write(script)
+    return subprocess.run(["diskpart", "/s", P("dp.txt")], capture_output=True, text=True, errors="replace")
+
+
+def full_windows():
+    """A small virtual disk, filled up with a file that is deleted later. Needs administrator rights."""
+    vhd = P("small.vhdx")
+    try:
+        r = diskpart(f'create vdisk file="{vhd}" maximum=160 type=expandable\nselect vdisk file="{vhd}"\nattach vdisk\n'
+                     "create partition primary\nformat fs=ntfs quick\nassign letter=R\n")
+    except OSError as e:
+        return f"skipped: cannot make a small disk here ({e})"
+    if r.returncode or not os.path.exists("R:\\"):
+        if os.environ.get("CI"):
+            raise AssertionError("could not make a disk: " + r.stdout[-300:])
+        return "skipped: cannot make a small disk here"
+    try:
+        filler = shutil.disk_usage("R:\\").free - TOTAL * 6 // 10 - (18 << 20)
+        with open("R:\\filler", "wb") as f:
+            for _ in range(filler >> 20):
+                f.write(bytes(1 << 20))
+        p = popen("R:\\o", A, mode="wait"); wait_line(p, "cannot write")
+        os.remove("R:\\filler"); p.communicate(timeout=60)
+        return check(p.returncode == 0 and same("R:\\o"), "paused, space freed, continued")
+    finally:
+        diskpart(f'select vdisk file="{vhd}"\ndetach vdisk\n')
 
 
 def t_existing():

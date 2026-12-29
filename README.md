@@ -58,7 +58,10 @@ folder inside the output folder, which you can delete once finished.
 
 `make test` runs the interruption tests. `make test-wine` runs them on the
 Windows build using Wine. The full-disk test needs root on Linux and is
-skipped otherwise.
+skipped otherwise. `tests/test_gui.py` drives the window, on Windows only.
+
+Every push is tested on GitHub, on Linux and on real Windows. The Windows
+programs it built can be downloaded from that run's page.
 
 ## Limits
 
