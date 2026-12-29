@@ -65,7 +65,6 @@ programs it built can be downloaded from that run's page.
 
 ## Limits
 
-- The Windows build has been tested only under Wine, not on real Windows.
 - `pack.py` needs Python, reads all input into memory and finds duplicates
   only on 4 KiB boundaries.
 - No license chosen yet for this project's own code. `lzma/` is from the
