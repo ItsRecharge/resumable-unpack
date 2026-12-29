@@ -16,23 +16,25 @@ static const wchar_t* kTitle = L"Resumable Unpack";
 static HWND g_wnd; static HFONT g_font; static HANDLE g_thread; static bool g_closing; static int g_dpi = 96;
 static std::vector<wstring> g_files;
 
-struct Question { wstring text; bool overwrite; bool yes; };
+enum Kind { RETRY, OVERWRITE, SKIP };
+struct Question { wstring text; Kind kind; bool yes; };
 struct Result { int code; wstring text; };
 struct Gui : Host {
-  std::atomic<uint64_t> done{0}, total{0}; bool replaceAll = false;
+  std::atomic<uint64_t> done{0}, total{0}; bool replaceAll = false, leftOut = false;
   std::vector<string> archives; string dir;
   void message(const string& t) override { SendMessageW(g_wnd, WM_NOTE, 0, (LPARAM)widen(t).c_str()); }
   void progress(uint64_t d, uint64_t t) override { done = d; total = t; }
   void paused(bool on) override { SendMessageW(g_wnd, WM_PAUSED, on, 0); }
-  bool put(const wstring& text, bool ow) { Question q{text, ow, false}; SendMessageW(g_wnd, WM_ASK, 0, (LPARAM)&q); return q.yes; }
-  bool problem(const string& why) override { return put(widen(why), false); }
-  bool overwrite(const string& p) override { return replaceAll || (replaceAll = put(widen(p), true)); }
+  bool put(const wstring& text, Kind k) { Question q{text, k, false}; SendMessageW(g_wnd, WM_ASK, 0, (LPARAM)&q); return q.yes; }
+  bool problem(const string& why) override { return put(widen(why), RETRY); }
+  bool skip(const string& why) override { bool yes = put(widen(why), SKIP); leftOut |= yes; return yes; }
+  bool overwrite(const string& p) override { return replaceAll || (replaceAll = put(widen(p), OVERWRITE)); }
 };
 static Gui g_host;
 
 static DWORD WINAPI work(void*) {
   Result r{0, L"Finished. Every checksum is OK."};
-  try { unpackAll(g_host.archives, g_host.dir, g_host); }
+  try { unpackAll(g_host.archives, g_host.dir, g_host); if (g_host.leftOut) r.text = L"Finished, but unsupported files were left out. The rest passed their checksums."; }
   catch (Stopped&) { r = {3, L"Stopped. Progress is saved: press Start to continue."}; }
   catch (std::bad_alloc&) { r = {1, L"Not enough memory."}; }
   catch (std::exception& e) { r = {1, widen(e.what())}; }
@@ -67,7 +69,7 @@ static void addFile(const wstring& f) {
 }
 static void pickFiles() {
   std::vector<wchar_t> b(1 << 16); OPENFILENAMEW o = {}; o.lStructSize = sizeof o; o.hwndOwner = g_wnd;
-  o.lpstrFilter = L"Resumable archives (*.rsm)\0*.rsm\0All files\0*.*\0"; o.lpstrFile = b.data(); o.nMaxFile = (DWORD)b.size();
+  o.lpstrFilter = L"Archives (*.arc, *.bin, *.rsm)\0*.arc;*.bin;*.rsm\0All files\0*.*\0"; o.lpstrFile = b.data(); o.nMaxFile = (DWORD)b.size();
   o.lpstrTitle = L"Choose archives"; o.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
   if (!GetOpenFileNameW(&o)) { if (CommDlgExtendedError() == FNERR_BUFFERTOOSMALL) MessageBoxW(g_wnd, L"Too many files at once. Add them in smaller groups.", kTitle, MB_ICONWARNING); return; }
   wstring dir = b.data(); const wchar_t* p = b.data() + dir.size() + 1;
@@ -82,7 +84,7 @@ static void pickFolder() {
 }
 static void start() {
   g_host.archives.clear(); for (auto& f : g_files) g_host.archives.push_back(narrow(f));
-  g_host.dir = narrow(outText()); g_host.stop = false; g_host.pause = false; g_host.replaceAll = false; g_host.done = 0; g_host.total = 0;
+  g_host.dir = narrow(outText()); g_host.stop = false; g_host.pause = false; g_host.replaceAll = false; g_host.leftOut = false; g_host.done = 0; g_host.total = 0;
   g_thread = CreateThread(nullptr, 0, work, nullptr, 0, nullptr);
   if (!g_thread) MessageBoxW(g_wnd, L"Could not start unpacking.", kTitle, MB_ICONERROR);
   else SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
@@ -135,7 +137,8 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
   case WM_ASK: {
     Question* q = (Question*)lp;
     if (g_closing) return 0;
-    if (q->overwrite) q->yes = MessageBoxW(w, (L"This file already exists:\n\n" + q->text + L"\n\nReplace it, and any other files with matching names?").c_str(), kTitle, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+    if (q->kind == SKIP) q->yes = MessageBoxW(w, (q->text + L"\n\nUnpack the rest?").c_str(), kTitle, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+    else if (q->kind == OVERWRITE) q->yes = MessageBoxW(w, (L"This file already exists:\n\n" + q->text + L"\n\nReplace it, and any other files with matching names?").c_str(), kTitle, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
     else q->yes = MessageBoxW(w, (L"Unpacking is paused.\n\n" + q->text + L"\n\nFix the problem and choose Retry to carry on, or Cancel to stop and continue later.").c_str(), kTitle, MB_RETRYCANCEL | MB_ICONWARNING) == IDRETRY;
     return 0; }
   case WM_FINISHED: {

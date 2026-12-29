@@ -14,14 +14,15 @@
 using std::string;
 
 static const char* kUsage =
-  "Usage: unpack [--every MB] [--on-error ask|wait|quit] [--overwrite] OUTDIR FILE.rsm...\n";
+  "Usage: unpack [--every MB] [--on-error ask|wait|quit] [--overwrite] [--skip-unsupported]\n              OUTDIR ARCHIVE...\n";
 
 struct Cli : Host {
-  string onError = "ask"; bool replace = false;
+  string onError = "ask"; bool replace = false, partial = false;
   void message(const string& t) override { printf("%s\n", t.c_str()); fflush(stdout); }
   void progress(uint64_t, uint64_t) override {}
   void paused(bool) override {}
   bool overwrite(const string&) override { return replace; }
+  bool skip(const string& why) override { if (partial) message(why); return partial; }
   bool problem(const string& why) override {
     fprintf(stderr, "\nPaused: %s\n", why.c_str()); fflush(stderr);
     if (onError == "wait") { for (int i = 0; i < 10 && !stop; i++) sleepMs(100); return true; }
@@ -44,6 +45,7 @@ static int run(const std::vector<string>& args) {
     if (s == "--every" && more) { g_cli.every = strtoull(args[++i].c_str(), nullptr, 10) << 20; if (!g_cli.every) bad = true; }
     else if (s == "--on-error" && more) g_cli.onError = args[++i];
     else if (s == "--overwrite") g_cli.replace = true;
+    else if (s == "--skip-unsupported") g_cli.partial = true;
     else if (s.compare(0, 2, "--") == 0) bad = true;
     else a.push_back(s);
   }

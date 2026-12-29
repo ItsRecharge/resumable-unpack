@@ -3,6 +3,9 @@
 An unpacker that can stop at any point and continue from its last save, by
 saving the full decompressor state. Early prototype.
 
+It opens FreeArc archives (`.arc`, or `.bin` files in that format) and its own
+`.rsm` format.
+
 ## Windows
 
 `ResumableUnpack.exe` has a window: add or drop archives, choose a folder,
@@ -16,17 +19,37 @@ To build them on Linux, install mingw-w64 and run `make windows`.
 ## Linux
 
     make
-    ./unpack OUTDIR out.rsm [more.rsm ...]
+    ./unpack OUTDIR ARCHIVE [more archives ...]
 
-## Making archives
+## FreeArc support
+
+| Works, with full save and resume | Not yet |
+|---|---|
+| `storing`, `lzma`, `rep`, `delta`, `exe`, in any combination | `ppmd`, `dict`, `lzp`, `tor`, `grzip`, `mm`, `tta`, `4x4`, `srep`, encryption |
+
+If an archive needs something unsupported, you are told what before anything
+is unpacked, and can choose to unpack the rest. Programs that an archive's
+configuration refers to are never run.
+
+FreeArc does not checksum its compressed data, so damage is found only after
+unpacking a file. After you replace the archive, work continues from the last
+save, or from the start of that solid block if the save was affected.
+
+File times, comments and recovery records are ignored. Expect to need disk
+space for two saves, each about as large as the LZMA dictionary, while
+unpacking.
+
+## Making .rsm archives
 
     python3 pack.py FOLDER out.rsm
 
 ## Command-line options
 
-- `--every MB`: how much output between saves (default 64)
+- `--every MB`: how much output between saves (default: automatic, at most
+  about 5% of the time)
 - `--on-error ask|wait|quit`: what to do on a full disk or damaged archive
 - `--overwrite`: replace files that already exist
+- `--skip-unsupported`: unpack what can be unpacked
 
 Run the same command again to continue. Progress is kept in a `.resume`
 folder inside the output folder, which you can delete once finished.
@@ -39,7 +62,6 @@ skipped otherwise.
 
 ## Limits
 
-- Opens only its own `.rsm` format, not FreeArc archives.
 - The Windows build has been tested only under Wine, not on real Windows.
 - `pack.py` needs Python, reads all input into memory and finds duplicates
   only on 4 KiB boundaries.

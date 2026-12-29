@@ -1,19 +1,20 @@
 CXXFLAGS ?= -O2 -Wall -Wextra
 WIN = x86_64-w64-mingw32-
-HDRS = engine.h platform.h
+HDRS = engine.h platform.h stages.h archive.h
+CORE = engine.cpp archive.cpp stages.cpp
 
-unpack: unpack.cpp engine.cpp platform_posix.cpp LzmaDec.o $(HDRS)
+unpack: unpack.cpp $(CORE) platform_posix.cpp LzmaDec.o Bra86.o $(HDRS)
 	$(CXX) -std=c++17 $(CXXFLAGS) -o $@ $(filter %.cpp %.o,$^)
-LzmaDec.o: lzma/LzmaDec.c
+%.o: lzma/%.c
 	$(CC) -O2 -c -o $@ $<
 
 # Windows programs: needs the mingw-w64 cross-compiler
 windows: unpack.exe ResumableUnpack.exe
-unpack.exe: unpack.cpp engine.cpp platform_win.cpp LzmaDec.w.o app.w.o $(HDRS)
+unpack.exe: unpack.cpp $(CORE) platform_win.cpp LzmaDec.w.o Bra86.w.o app.w.o $(HDRS)
 	$(WIN)g++ -std=c++17 -DUNICODE -D_WIN32_WINNT=0x0601 $(CXXFLAGS) -municode -static -s -o $@ $(filter %.cpp %.o,$^)
-ResumableUnpack.exe: gui_win.cpp engine.cpp platform_win.cpp LzmaDec.w.o app.w.o $(HDRS)
+ResumableUnpack.exe: gui_win.cpp $(CORE) platform_win.cpp LzmaDec.w.o Bra86.w.o app.w.o $(HDRS)
 	$(WIN)g++ -std=c++17 -DUNICODE -D_WIN32_WINNT=0x0601 $(CXXFLAGS) -municode -mwindows -static -s -o $@ $(filter %.cpp %.o,$^) -lcomctl32 -lcomdlg32 -lole32 -lshell32
-LzmaDec.w.o: lzma/LzmaDec.c
+%.w.o: lzma/%.c
 	$(WIN)gcc -O2 -c -o $@ $<
 app.w.o: app.rc app.manifest
 	$(WIN)windres -o $@ $<

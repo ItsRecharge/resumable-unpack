@@ -3,6 +3,8 @@ Usage: test.py PROGRAM...   for example: test.py ./unpack   or: test.py wine ./u
 """
 import filecmp, os, random, shutil, signal, struct, subprocess, sys, tempfile, time, zlib
 from concurrent.futures import ThreadPoolExecutor
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import make_arc
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CMD = [os.path.abspath(a) if os.path.exists(a) else a for a in sys.argv[1:]] or [os.path.join(HERE, "unpack")]
 WINE = "wine" in CMD[0]
@@ -172,6 +174,86 @@ def t_unicode_long():
     return check(p.returncode == 0 and same(P("öut"), P("uni")), p.err or "non-English and very long paths")
 
 
+FULL = "rep:4mb+exe+delta+lzma:1mb:normal:bt4:128"
+
+
+def files_of(d):
+    r = []
+    for root, dirs, names in os.walk(d):
+        rel = os.path.relpath(root, d).replace(os.sep, "/"); rel = "" if rel == "." else rel
+        r += [(rel, n, open(os.path.join(root, n), "rb").read()) for n in sorted(names)]
+    return r
+
+
+def t_arc_methods():
+    f = files_of(P("src")); small = [(d, n, b[:700_001]) for d, n, b in f]
+    os.makedirs(P("srcs")); jobs = []
+    for d, n, b in small:
+        os.makedirs(P("srcs", d), exist_ok=True); open(P("srcs", d, n), "wb").write(b)
+    os.makedirs(P("srcs", "emptydir"))
+    methods = ["storing", "lzma:64kb:fast:32", "lzma:1mb:max:lc0:lp2:pb1", "rep:1mb", "rep:64kb+lzma:1mb", "delta", "exe", "exe+rep:256kb+lzma:1mb", "rep:96kb+rep:1mb", "delta+exe+storing", FULL]
+    for i, m in enumerate(methods):
+        make_arc.make(P(f"m{i}.arc"), [[(m, small[:3]), ("storing", [("", "emptydir", None)])], [(m, small[3:])]])
+        p = run(P(f"am{i}"), P(f"m{i}.arc")); check(p.returncode == 0 and same(P(f"am{i}"), P("srcs")) and os.path.isdir(P(f"am{i}", "emptydir")), f"{m}: {p.err}")
+    for n in range(0, 12):   # tiny inputs, where the exe filter has special cases
+        b = b"\x90\xe8\0\0\0\0\xe8\1\0\0\0\xe9"[:n]; make_arc.make(P(f"t{n}.arc"), [[("lzma:64kb", [("", "t", b)])]])
+        p = run(P(f"at{n}"), P(f"t{n}.arc")); check(p.returncode == 0 and open(P(f"at{n}", "t"), "rb").read() == b, f"{n} bytes: {p.err}")
+    return f"{len(methods)} method chains"
+
+
+def t_arc_kill():
+    kills = 0
+    for i in range(8):
+        p = popen(P("a2"), ARC, every=1)
+        try:
+            wait_saved(P("a2"), newest(P("a2"))[0] + random.randint(2, 4)); time.sleep(random.uniform(0, .03))
+            p.kill(); kills += p.wait() != 0
+        finally:
+            p.kill(); p.communicate()
+    p = run(P("a2"), ARC)
+    return check(p.returncode == 0 and kills >= 5 and (saved_at(p) or 0) > 0 and same(P("a2")), f"{kills} kills, last resume at {saved_at(p)}, {p.err}")
+
+
+def t_arc_damage():
+    d = bytearray(open(ARC, "rb").read()); d[len(d) * 2 // 3] ^= 0x55
+    open(P("abad.arc"), "wb").write(d)
+    # Swap in a good copy while it waits.
+    p = popen(P("a3"), P("abad.arc"), mode="wait", every=1); wait_line(p, "is damaged")
+    shutil.copy(ARC, P("agood.tmp")); os.replace(P("agood.tmp"), P("abad.arc")); p.communicate(timeout=60)
+    check(p.returncode == 0 and same(P("a3")), "while waiting")
+    # Stop at the damage instead, then run again: first still damaged, then fixed.
+    open(P("abad.arc"), "wb").write(d)
+    a = run(P("a4"), P("abad.arc"), every=1); b = run(P("a4"), P("abad.arc"), every=1)
+    check(a.returncode == 3 and b.returncode == 3, "should stop")
+    shutil.copy(ARC, P("abad.arc")); p = run(P("a4"), P("abad.arc"), every=1)
+    return check(p.returncode == 0 and same(P("a4")), "repaired both while waiting and after stopping " + p.err)
+
+
+def t_arc_unsupported():
+    f = files_of(P("src2")); make_arc.make(P("un.arc"), [[("storing", f), ("ppmd:8:1mb", [("", "other", b"zz")])]])
+    p = run(P("a5"), P("un.arc")); check(p.returncode == 1 and "ppmd" in p.err and not os.path.exists(P("a5", "second.txt")), p.err)
+    p = run(P("a5"), P("un.arc"), more=["--skip-unsupported"]); check(p.returncode == 0 and same(P("a5"), P("src2")), p.err)
+    make_arc.make(P("esc.arc"), [[("storing", [("../up", "x", b"1")])]]); p = run(P("a6"), P("esc.arc"))
+    return check(p.returncode == 1 and "unsafe" in p.err, "named, refused, or skipped on request")
+
+
+def t_arc_fuzz():
+    rnd = random.Random(3); f = [("d", "a", text[:60_000]), ("", "b", bytes(5000) + noise[:9000])]
+    make_arc.make(P("fz.arc"), [[(FULL.replace("lzma:1mb:normal:bt4:128", "storing"), f)]]); good = open(P("fz.arc"), "rb").read(); caught, n = 0, 40 if WINE else 150
+    p = run(P("fgood"), P("fz.arc")); check(p.returncode == 0, "undamaged archive must work: " + p.err)
+    for i in range(n):
+        d = bytearray(good)
+        for _ in range(rnd.randint(1, 3)):
+            d[rnd.randrange(len(d))] = rnd.choice((0, 1, 127, 255, rnd.randrange(256)))
+        if i % 10 == 0:
+            d = d[:rnd.randrange(len(d))]
+        open(P(f"fz{i}.arc"), "wb").write(d); p = run(P(f"fo{i}"), P(f"fz{i}.arc"))
+        check(p.returncode in (0, 1, 3), f"crashed with {p.returncode} on {i}: {p.err[-300:]}"); caught += p.returncode != 0
+        if p.returncode == 0:
+            check(open(P(f"fo{i}", "b"), "rb").read() == f[1][2] and open(P(f"fo{i}", "d", "a"), "rb").read() == f[0][2], f"wrong output accepted on {i}")
+    return f"{n} corrupted archives, {caught} rejected, no crash or wrong output"
+
+
 def pack(src, dst):
     subprocess.run([sys.executable, os.path.join(HERE, "pack.py"), P(src), P(dst)], check=True, stdout=subprocess.DEVNULL)
 
@@ -188,12 +270,14 @@ with ThreadPoolExecutor() as ex:
     list(ex.map(lambda a: pack(*a), [("src", "t.rsm"), ("src2", "t2.rsm")]))
 shutil.copytree(P("src"), P("both")); shutil.copy(P("src2", "second.txt"), P("both"))
 A, B = P("t.rsm"), P("t2.rsm")
+ARC = P("t.arc"); fs = files_of(P("src"))
+make_arc.make(ARC, [[(FULL, fs[:4])], [("exe+rep:1mb+lzma:1mb", fs[4:])]])
 d = bytearray(open(A, "rb").read()); d[len(d) // 2] ^= 1; open(P("bad2.rsm"), "wb").write(d)
 TOTAL = sum(os.path.getsize(os.path.join(r, f)) for r, _, n in os.walk(P("src")) for f in n)
 print(f"{TOTAL >> 20} MB of test data, {' '.join(CMD)}")
 
 failed = 0
-with ThreadPoolExecutor(3) as ex:
+with ThreadPoolExecutor(4) as ex:
     jobs = [(n[2:], ex.submit(f)) for n, f in list(globals().items()) if n.startswith("t_")]
     for name, job in jobs:
         try:
